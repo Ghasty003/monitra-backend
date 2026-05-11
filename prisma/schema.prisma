@@ -1,0 +1,325 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+// Monitra — Prisma Schema
+// PostgreSQL + Prisma 
+// -------------------------------------------------------
+// Table of contents
+//   1. Enums
+//   2. Auth & Identity    — User, Session
+//   3. Multi-tenancy      — Organization, Membership
+//   4. Projects & Keys    — Project, ApiKey
+//   5. Core pipeline      — Issue, Event
+//   6. Alerts             — AlertRule, Notification
+// -------------------------------------------------------
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -------------------------------------------------------
+// 1. ENUMS
+// -------------------------------------------------------
+
+enum MemberRole {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+// The severity level attached to every event (and inherited by the Issue)
+enum EventLevel {
+  FATAL
+  ERROR
+  WARNING
+  INFO
+  DEBUG
+}
+
+// Lifecycle of an Issue — not an individual event
+enum IssueStatus {
+  OPEN
+  RESOLVED
+  IGNORED
+  REGRESSED // was RESOLVED, then appeared again
+}
+
+enum AlertCondition {
+  NEW_ISSUE // fires the first time a fingerprint is seen
+  REGRESSION // fires when a RESOLVED issue re-appears
+  FREQUENCY // fires when an issue hits N events in M minutes
+  SPIKE // fires when overall project error rate jumps
+}
+
+// -------------------------------------------------------
+// 2. AUTH & IDENTITY
+// -------------------------------------------------------
+
+model User {
+  id            String  @id @default(uuid())
+  email         String  @unique
+  password_hash String
+  name          String
+  avatar_url    String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  memberships Membership[]
+  sessions    Session[]
+}
+
+// One row per active login session.
+// Lets you list and revoke sessions (like the settings page in Shrtnr).
+model Session {
+  id         String   @id @default(uuid())
+  user_id    String
+  token_hash String   @unique
+  device     String?
+  ip         String?
+  expires_at DateTime
+  created_at DateTime @default(now())
+  last_used  DateTime @default(now())
+
+  // Revocation
+  revoked_at    DateTime?
+  revoke_reason String? // "logout" | "logout_all" | "reuse_detected" | "expired"
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  @@index([user_id])
+  @@index([user_id, revoked_at]) // for querying active sessions
+}
+
+// -------------------------------------------------------
+// 3. MULTI-TENANCY
+// -------------------------------------------------------
+
+model Organization {
+  id   String @id @default(uuid())
+  name String
+  slug String @unique // used in URLs: monitra.io/acme-corp
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  memberships Membership[]
+  projects    Project[]
+}
+
+model Membership {
+  id              String     @id @default(uuid())
+  user_id         String
+  organization_id String
+  role            MemberRole @default(MEMBER)
+
+  created_at DateTime @default(now())
+
+  user         User         @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+
+  // A user can only have one role per org
+  @@unique([user_id, organization_id])
+  @@index([organization_id])
+}
+
+// -------------------------------------------------------
+// 4. PROJECTS & KEYS
+// -------------------------------------------------------
+
+model Project {
+  id              String @id @default(uuid())
+  organization_id String
+  name            String
+  slug            String // e.g. "my-web-app"
+
+  // The public_key is the credential the SDK sends.
+  // Full DSN is constructed as: https://{public_key}@ingest.monitra.io/{id}
+  // We never store the full DSN — we always build it at runtime.
+  public_key  String  @unique @default(uuid())
+  platform    String  @default("javascript") // javascript | node | python (future)
+  environment String? // optional default environment label
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  organization Organization @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+  issues       Issue[]
+  events       Event[]
+  api_keys     ApiKey[]
+  alert_rules  AlertRule[]
+
+  // Two projects in the same org cannot share a slug
+  @@unique([organization_id, slug])
+  @@index([organization_id])
+}
+
+// API keys are for programmatic dashboard access (CI scripts, integrations).
+// Separate from DSNs, which are for SDK ingestion.
+model ApiKey {
+  id         String    @id @default(uuid())
+  project_id String
+  name       String // human label: "GitHub Actions key"
+  key_hash   String    @unique // SHA-256 of the raw key — never store raw
+  last_used  DateTime?
+  created_at DateTime  @default(now())
+
+  project Project @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  @@index([project_id])
+}
+
+// -------------------------------------------------------
+// 5. CORE PIPELINE — Issue + Event
+// -------------------------------------------------------
+
+// An Issue represents a unique bug — a group of Events with the same root cause.
+// event_count and user_count are denormalized counters.
+// Incrementing them in the worker via an atomic upsert is far cheaper
+// than running COUNT(*) queries on the events table at dashboard load time.
+model Issue {
+  id          String @id @default(uuid())
+  project_id  String
+  fingerprint String // deterministic hash — see worker fingerprinting logic
+
+  title   String // "{ErrorType}: {normalized message}"
+  culprit String? // "src/api/users.ts in getUser" — topmost app frame
+
+  level  EventLevel  @default(ERROR)
+  status IssueStatus @default(OPEN)
+
+  // Denormalized counters — updated atomically by the worker
+  event_count Int @default(1)
+  user_count  Int @default(0)
+
+  first_seen DateTime @default(now())
+  last_seen  DateTime @default(now())
+
+  // Tracks which release introduced this issue and, optionally, which resolved it.
+  // Populated once release tracking is wired up in the SDK (Phase 3).
+  introduced_in_release String?
+  resolved_in_release   String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  project       Project        @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  events        Event[]
+  notifications Notification[]
+
+  // The fingerprint must be unique per project — same bug, same bucket
+  @@unique([project_id, fingerprint])
+  // Hot query paths the dashboard will hit constantly
+  @@index([project_id, last_seen(sort: Desc)]) // issues list sorted by most recent
+  @@index([project_id, status]) // filter by open/resolved/ignored
+  @@index([project_id, first_seen(sort: Desc)]) // "new issues" view
+}
+
+// An Event is a single occurrence of an error.
+// The id comes from the SDK (event_id field in the payload).
+// Using the SDK-generated ID as our primary key gives us free deduplication —
+// if the SDK retries a failed send, the second insert hits a unique conflict and is ignored.
+model Event {
+  id         String @id // set to SDK's event_id — intentionally not @default
+  issue_id   String
+  project_id String
+
+  level     EventLevel
+  timestamp DateTime // when the error happened, from the SDK clock
+
+  // Core error data
+  error_type  String? // "TypeError"
+  error_value String? // "Cannot read properties of undefined"
+  stacktrace  Json? // StackFrame[] — normalized by the worker
+
+  // Context blobs — stored as JSON because the shape varies per platform/SDK version.
+  // The worker normalizes these before writing, so they are never raw SDK payloads.
+  breadcrumbs  Json? // Breadcrumb[]
+  user_context Json? // { id?, email?, ip_address? } — PII scrubbed by worker
+  request      Json? // { url, method, headers } — sensitive headers stripped
+  tags         Json? // Record<string, string> — e.g. { version: "1.2.3", env: "prod" }
+  extra        Json? // arbitrary developer-supplied context
+
+  // Release & environment — duplicated from SDK init config on every event
+  // so you can query "all events in release 1.4.2" without joining issues
+  release     String?
+  environment String?
+
+  // SDK metadata
+  sdk_name    String?
+  sdk_version String?
+
+  created_at DateTime @default(now())
+
+  issue   Issue   @relation(fields: [issue_id], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [project_id], references: [id], onDelete: Cascade)
+
+  // Query paths:
+  @@index([issue_id, timestamp(sort: Desc)]) // events for a given issue
+  @@index([project_id, timestamp(sort: Desc)]) // all events for a project (analytics)
+  @@index([project_id, release]) // events by release version
+}
+
+// -------------------------------------------------------
+// 6. ALERTS & NOTIFICATIONS
+// -------------------------------------------------------
+
+// One AlertRule = one configured trigger for one project.
+// A project can have multiple rules (e.g. one for new issues, one for spikes).
+model AlertRule {
+  id         String @id @default(uuid())
+  project_id String
+  name       String // human label: "Notify on new fatal errors"
+
+  condition  AlertCondition
+  threshold  Int? // for FREQUENCY: N events
+  window_min Int? // for FREQUENCY/SPIKE: within M minutes
+  enabled    Boolean        @default(true)
+
+  // Where to send the notification.
+  // Stored as JSON array to support multiple channels per rule
+  // without a separate join table.
+  // Shape: [{ type: "email", target: "eng@acme.com" }, { type: "webhook", target: "https://..." }]
+  channels Json
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  project       Project        @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  notifications Notification[]
+
+  @@index([project_id])
+}
+
+// Append-only log of every notification attempt.
+// The unique constraint on (rule_id, issue_id, window_start) makes the
+// alerting worker idempotent — a crash and re-run won't double-send.
+model Notification {
+  id            String  @id @default(uuid())
+  alert_rule_id String
+  issue_id      String?
+
+  channel String // "email" | "slack" | "discord" | "webhook"
+  status  String // "sent" | "failed"
+  error   String? // failure reason if status = "failed"
+
+  // The start of the time window this alert fires for.
+  // Used as part of the idempotency key for FREQUENCY/SPIKE rules.
+  window_start DateTime?
+
+  sent_at DateTime @default(now())
+
+  alert_rule AlertRule @relation(fields: [alert_rule_id], references: [id], onDelete: Cascade)
+  issue      Issue?    @relation(fields: [issue_id], references: [id], onDelete: SetNull)
+
+  // Idempotency — one notification per rule per issue per window
+  @@unique([alert_rule_id, issue_id, window_start])
+  @@index([alert_rule_id])
+}

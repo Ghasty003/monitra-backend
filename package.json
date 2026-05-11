@@ -1,0 +1,47 @@
+{
+  "name": "monitra-backend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "ingestion": "tsx ingestion/index.ts",
+    "worker": "tsx workers/index.ts",
+    "api": "tsx api/index.ts",
+    "ingestion:prod": "node dist/ingestion/index.js",
+    "worker:prod": "node dist/workers/index.js",
+    "api:prod": "node dist/api/index.js",
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "db:migrate": "prisma migrate dev",
+    "db:generate": "prisma generate",
+    "db:studio": "prisma studio",
+    "db:seed": "tsx lib/seed.ts"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^25.6.2",
+    "@types/pg": "^8.20.0",
+    "prisma": "^7.8.0",
+    "tsup": "^8.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.3"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.2.0",
+    "@prisma/adapter-pg": "^7.8.0",
+    "@prisma/client": "^7.8.0",
+    "bcryptjs": "^3.0.3",
+    "bullmq": "^5.76.6",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "fastify": "^5.8.5",
+    "ioredis": "^5.10.1",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.20.0",
+    "zod": "^4.4.3"
+  }
+}
